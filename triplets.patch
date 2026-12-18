@@ -1,0 +1,12 @@
+--- simdutf.cpp
++++ simdutf.cpp
+@@ -33830,3 +33830,3 @@
+       // useful.
+-      /*if(mask == 0) {
++      if(mask == 0) {
+         // We only have three-byte code units. Use fast path.
+@@ -33846,3 +33846,3 @@
+         continue;
+-      }*/
++      }
+       const uint8_t mask0 = uint8_t(mask);

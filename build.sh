@@ -19,11 +19,22 @@ if [[ ! -f build/singleheader.zip ]]; then
 fi
 
 printf '%s\n' '8f18779b5605ab3ce2f8e4a1abb409c64253f22403207732365e305d0d6e8025  build/singleheader.zip' | sha256sum -c
-unzip -ojq build/singleheader.zip simdutf.cpp simdutf.h simdutf_c.h -d build
-"${CXX:-g++}" -std=c++17 -O3 -DNDEBUG -fPIC -shared -fno-semantic-interposition -DSIMDUTF_IMPLEMENTATION_ICELAKE=0 -DSIMDUTF_IMPLEMENTATION_WESTMERE=0 -DSIMDUTF_IMPLEMENTATION_FALLBACK=0 -DSIMDUTF_USE_STATIC_INITIALIZATION=1 build/simdutf.cpp -o build/libsimdutf.so
-"${CC:-gcc}" -std=c99 -O2 -Wall -Wextra -Werror -fno-pie -no-pie -Ibuild repro.c -Lbuild '-Wl,-rpath,$ORIGIN' -lsimdutf -ldl -o build/repro
+out=build
+if [[ ${1:-} == compare && -n ${2:-} ]]; then
+	case "$2" in
+		triplets|fixed|ahead) out="build/$2" ;;
+		*) exit 1 ;;
+	esac
+	mkdir -p "$out"
+fi
+unzip -ojq build/singleheader.zip simdutf.cpp simdutf.h simdutf_c.h -d "$out"
+if [[ $out != build ]]; then
+	patch -F0 "$out/simdutf.cpp" < "$2.patch"
+fi
+"${CXX:-g++}" -std=c++17 -O3 -DNDEBUG -fPIC -shared -fno-semantic-interposition -DSIMDUTF_IMPLEMENTATION_ICELAKE=0 -DSIMDUTF_IMPLEMENTATION_WESTMERE=0 -DSIMDUTF_IMPLEMENTATION_FALLBACK=0 -DSIMDUTF_USE_STATIC_INITIALIZATION=1 "$out/simdutf.cpp" -o "$out/libsimdutf.so"
+"${CC:-gcc}" -std=c99 -O2 -Wall -Wextra -Werror -fno-pie -no-pie -I"$out" repro.c -L"$out" '-Wl,-rpath,$ORIGIN' -lsimdutf -ldl -o "$out/repro"
 
 if [[ ${1:-} == compare ]]; then
-	cp --reflink=never build/libsimdutf.so build/libsimdutf-copy.so
-	"${CC:-gcc}" -std=c99 -O2 -Wall -Wextra -Werror -fno-pie -no-pie -DREDUCE -Ibuild repro.c -Lbuild '-Wl,-rpath,$ORIGIN' -lsimdutf -ldl -o build/compare
+	cp --reflink=never "$out/libsimdutf.so" "$out/libsimdutf-copy.so"
+	"${CC:-gcc}" -std=c99 -O2 -Wall -Wextra -Werror -fno-pie -no-pie -DREDUCE -I"$out" repro.c -L"$out" '-Wl,-rpath,$ORIGIN' -lsimdutf -ldl -o "$out/compare"
 fi

@@ -1,0 +1,26 @@
+--- simdutf.cpp
++++ simdutf.cpp
+@@ -33671,0 +33672,2 @@
++  __m256i first, second, third;
++  bool primed = false;
+@@ -33673 +33675,17 @@
+-    __m256i in = _mm256_loadu_si256((__m256i *)buf);
++    __m256i in;
++    if (!primed && end - buf >= 48) {
++      first = _mm256_loadu_si256((__m256i *)buf);
++      second = _mm256_loadu_si256((__m256i *)(buf + 16));
++      third = _mm256_loadu_si256((__m256i *)(buf + 32));
++      primed = true;
++    }
++    if (primed) {
++      in = first;
++      first = second;
++      second = third;
++      if (end - buf >= 64) {
++        third = _mm256_loadu_si256((__m256i *)(buf + 48));
++      }
++    } else {
++      in = _mm256_loadu_si256((__m256i *)buf);
++    }
+@@ -33923,0 +33942 @@
++      primed = false;

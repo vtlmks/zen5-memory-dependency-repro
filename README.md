@@ -2,6 +2,23 @@
 
 A 4 KiB UTF-16LE to UTF-8 conversion can stay slow after an unrelated ASCII conversion. This program runs the same simdutf 9.5.0 Haswell code on the same CJK input and output addresses before and after the ASCII workload. Shifting only the output by 128 bytes provides a control.
 
+## Offline CPU diagnostic
+
+To check for the same timing pattern without downloading simdutf, build the [standalone AVX2 loop](loops.S) and run the [diagnostic](diagnose.py) on one logical CPU. Replace 9 with an available CPU. This uses Linux x86-64, glibc, AVX2, Bash, GCC, Python 3 and taskset. It needs about 162 MiB of buffer space, normal scheduling and no elevated privileges or hardware counters.
+
+```sh
+./build.sh reduce
+taskset -c 9 ./diagnose.py
+```
+
+The diagnostic runs ten fresh processes with six trials of each [placement](#reproduce-the-slowdown-without-simdutf) per process. A qualifying trial requires at least a 10% increase in the original-to-shifted time ratio over that trial's baseline in both post-training pairs. The summary uses the program's unrounded decision and excludes trials with a recorded thread context switch from the end of the baseline through the second pair.
+
+* The verdict is **Inconclusive measurements** if any negative control qualifies or if the shared case or any negative control has no retained trials. The controls use a copied file, a neighboring loop or no training.
+* **Slowdown reproduced** means at least one retained shared trial qualified with clean controls.
+* **No slowdown observed** means no shared trial qualified with clean controls. The effect is intermittent and can depend on buffer placement. A slow baseline or a similar increase at both placements can hide the effect.
+
+The same-entry case is reported separately. It can also reproduce the effect. The diagnostic prints medians for qualifying and remaining shared trials separately. The last column follows a requested 2 ms sleep and a shifted warmup. The program does not check for idle entry. Run `taskset -c 9 ./build/reduce` for the individual CSV rows from a single launch.
+
 ## Quick test
 
 Use Linux x86-64 with glibc, AVX2, BMI1 and BMI2. The build needs Bash, GCC and G++ with C++17 support, curl, unzip and sha256sum. The first build downloads and verifies the [simdutf 9.5.0 release archive](https://github.com/simdutf/simdutf/releases/download/v9.5.0/singleheader.zip). An existing copy can be placed at `build/singleheader.zip`.
@@ -20,7 +37,7 @@ trial   before   +128    after1   after2    +128   return   sleep   change
     2    288.0   289.3    326.6    334.7   284.6    337.0   288.1   +16.2%
 ```
 
-The last column compares `after2` with `before`. Each batch averages 8,192 calls. The program requests a 2 ms sleep before each trial and before the final probe, then warms up with a shifted batch. The sleep column reports the subsequent aligned batch. The effect is intermittent. A fresh process can produce a different result.
+The last column compares `after2` with `before`. Each batch averages 8,192 calls. The program requests a 2 ms sleep before each trial and before the final probe, then warms up with a shifted batch. Each trial uses its own baseline even if it starts slow. The final probe does not determine whether the trial is retained. The sleep column reports the subsequent aligned batch. The effect is intermittent. A fresh process can produce a different result.
 
 ## Measure onset and persistence
 
@@ -102,3 +119,53 @@ Every launch of both programs had at least one episode with the shared mapping. 
 In a separate continuous assembly run, all 2,374 pairs qualified over 5,001 ms with zero recorded thread context switches. The ratio returned to within 0.7% of baseline after the sleep.
 
 Changing the trainer's backing file at the same virtual address eliminated the observed transfer in both programs. Moving the assembly trainer within the shared page also eliminated it. The two probes differ in how often training through the probe's own entry point works. These observations constrain which instruction locations interact. Timing alone does not identify a predictor or its indexing scheme.
+
+## Testing changes to simdutf
+
+For 16 nonsurrogate UTF-16 code units that each need three UTF-8 bytes, the stock Haswell converter still gets four output increments from table rows selected by the input. All four increments are 12 on this fixture. A fixed-width path can calculate the store addresses at offsets 0, 12, 24 and 36 and advance the pointer by 48 before the packed bytes are available.
+
+Build the four libraries separately from the verified 9.5.0 archive. In addition to the simdutf build requirements, the variants need GNU patch. The [correctness check](check-variants.py) uses Python 3 and compares both byte orders against Python's UTF-8 encoding with guard pages after the input and output buffers.
+
+```bash
+set -eu
+./build.sh compare
+for variant in triplets fixed ahead; do
+	./build.sh compare "$variant"
+done
+python3 check-variants.py
+```
+
+* [triplets](triplets.patch) removes the comment delimiters around the existing three-byte fast path. It uses two 256-bit shuffles and a fixed output advance.
+* [fixed](fixed.patch) keeps the four table-driven shuffles and specializes only the store offsets and pointer advance for a zero mask.
+* [ahead](ahead.patch) loads three vectors ahead in the steady state and retains the variable increments.
+
+Run each build once per round, rotating the starting build. The output files contain the same columns as the placement comparison above.
+
+```bash
+set -eu
+cpu=9
+variants=(stock triplets fixed ahead)
+for i in {0..9}; do
+	for j in {0..3}; do
+		name=${variants[(i+j)%4]}
+		dir=build/$name
+		if [[ $name == stock ]]; then
+			dir=build
+		fi
+		taskset -c "$cpu" "$dir/compare" > "$name-$i.csv"
+	done
+done
+```
+
+In this separate series on the 9950X3D with GCC 16.2.0, boost enabled and CPU 9, all 960 trials were retained. No copied or untrained trial qualified.
+
+| Build | Shared | Same entry |
+| --- | ---: | ---: |
+| Stock | 51/60 | 49/60 |
+| Triplets | 0/60 | 0/60 |
+| Fixed | 0/60 | 0/60 |
+| Ahead | 0/60 | 0/60 |
+
+Across all shared trials, the fast path reduced the median baseline time from 288.9 to 209.1 ns per conversion. With fixed offsets and the original shuffles the baseline was 268.3 ns. Recompilation also moves the input load, so these comparisons measure the effect of each build as a whole.
+
+Inspect both placements in the read-ahead results. In one shared trial the original placement went from 287.27 to 329.85 ns per call, while the shifted placement went from 289.53 to 330.71 ns. Both increased by about 14% and the relative criterion missed the change.

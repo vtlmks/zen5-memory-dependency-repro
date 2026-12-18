@@ -1,0 +1,12 @@
+--- simdutf.cpp
++++ simdutf.cpp
+@@ -33875,0 +33876,9 @@
++      if (mask == 0) {
++        _mm_storeu_si128((__m128i *)utf8_output, utf8_0);
++        _mm_storeu_si128((__m128i *)(utf8_output + 12), utf8_1);
++        _mm_storeu_si128((__m128i *)(utf8_output + 24), utf8_2);
++        _mm_storeu_si128((__m128i *)(utf8_output + 36), utf8_3);
++        utf8_output += 48;
++        buf += 16;
++        continue;
++      }
