@@ -1,0 +1,57 @@
+# Zen 5 memory dependency reproducer
+
+A 4 KiB UTF-16LE to UTF-8 conversion can stay slow after an unrelated ASCII conversion. This program runs the same simdutf 9.5.0 Haswell code on the same CJK input and output addresses before and after the ASCII workload. Shifting only the output by 128 bytes provides a control.
+
+## Quick test
+
+Use Linux x86-64 with glibc, AVX2, BMI1 and BMI2. The build needs Bash, GCC and G++ with C++17 support, curl, unzip and sha256sum. The first build downloads and verifies the [simdutf 9.5.0 release archive](https://github.com/simdutf/simdutf/releases/download/v9.5.0/singleheader.zip). An existing copy can be placed at `build/singleheader.zip`.
+
+```sh
+./build.sh
+taskset -c 9 ./build/repro
+```
+
+Replace 9 with one available logical CPU. Use normal scheduling. The program needs about 162 MiB for its buffers and requires neither root nor performance counters. It leaves boost and SMT settings unchanged.
+
+The ten rows show nanoseconds per conversion. Look for an increase in **both** aligned batches after training, a stable shifted control, and a return to the higher time when the output address moves back. One example from a Ryzen 9 9950X3D was
+
+```text
+trial   before   +128    after1   after2    +128   return   sleep   change
+    2    288.0   289.3    326.6    334.7   284.6    337.0   288.1   +16.2%
+```
+
+The last column compares `after2` with `before`. Each batch averages 8,192 calls. The program requests a 2 ms sleep before each trial and before the final probe, then warms up with a shifted batch. The sleep column reports the subsequent aligned batch. The effect is intermittent. A fresh process can produce a different result.
+
+## Measure onset and persistence
+
+Pass a positive observation window in milliseconds. Each launch runs **two** trials, each with its own baseline and the full observation window after training. The summary goes to stderr. Redirect stdout to keep all timed pairs.
+
+```sh
+taskset -c 9 ./build/repro 5000 > timing.csv
+```
+
+* **Continuous** runs all 160 ASCII conversions without intervening probes. The first observation comes after training.
+* **Sampled** measures an aligned and shifted pair every 16 ASCII conversions. Each step processes 64 MiB of input. The first post-training pair covers the 160-call boundary. The intermediate probes change the instruction stream and the time between training calls.
+
+Both trials keep converting CJK during the observation window. The program buffers the pairs until after the post-sleep check. A pair took about 5 ms on the 9950X3D. A transition can occur between probes or within a batch.
+
+`relative_pct` is 100 × ((aligned / shifted) / (before_aligned / before_shifted) − 1). Two consecutive pairs at or above +10% qualify as an episode, starting with the first pair. A single below-threshold pair ends the run. The summary reports the span from the start of the first qualifying pair through the end of the last, including any intervening training. **Still slow at cutoff** means the episode was ongoing at the final probe. The post-sleep pair is reported separately.
+
+`start_ms` and `from_train_end_ms` use the beginning and end of training as their respective origins. `pair_ms` covers both batches. `switches` counts voluntary and involuntary thread context switches since the previous pair or the start of the baseline. `streak` is the current count of consecutive qualifying pairs. The clock is `CLOCK_MONOTONIC_RAW`. The timing threshold is separate from the hardware-counter criteria in the [original investigation](https://vtlmks.github.io/2026/11/29/zen-5-memory-dependency-state/). The program does not measure idle residency, sibling activity or host scheduling inside a VM.
+
+## Observations
+
+On a Ryzen 9 9950X3D with SMT and boost enabled, logical CPU 9 (sibling 25), performance governor, Linux 7.3.4 and GCC 16.2.0, two launches illustrate the range of outcomes.
+
+| Trial | First slow pair | Observed span | Result |
+| --- | ---: | ---: | --- |
+| Continuous, 250 ms window | After 160 calls | 95.05 ms | Returned below threshold while probing |
+| Sampled, 5,000 ms window | After 48 calls | 5,051.86 ms | Still slow at cutoff |
+
+Neither trial recorded a thread context switch before the final sleep. In the shorter trial the aligned median went from 357.7 ns during the episode to 291.3 ns afterward. The corresponding shifted medians were 288.5 and 291.3 ns. In the longer trial all 970 post-training pairs qualified. The post-sleep ratio was within 0.4% of baseline. These examples come from separate launches and do not estimate how frequently the effect occurs.
+
+## Workload
+
+Both paths use the unmodified `simdutf_convert_utf16le_to_utf8` entry point. The build enables only the Haswell backend. A second glibc loader namespace gives the ASCII loop distinct instruction addresses. The trainer rotates through 16 buffers containing 4 MiB each of UTF-16LE ASCII, processing 640 MiB in total. The probe repeats U+65E5, U+672C and U+8A9E across 2,048 code units and produces 6,144 bytes.
+
+The probe uses a 2 MiB aligned allocation and requests transparent huge pages. Its input starts at offset `0x240` and its output at 1 MiB plus `0x280` or `0x300`. This small reproducer leaves physical backing to Linux. The original experiment used a locked shared huge page.
