@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 
 #define _GNU_SOURCE
-#include "simdutf_c.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <sched.h>
@@ -11,6 +10,30 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
+
+#ifdef ASSEMBLY
+#include <stdint.h>
+#include <uchar.h>
+extern size_t workload(const char16_t *, size_t, char *);
+#define CONVERT workload
+#define LIBRARY "libloops"
+#define SYMBOL "workload"
+#define TRAIN_WORD 0x4141
+#define TRAINER_LABEL "trainer"
+#define TRAINER_COLUMN "trainer_calls"
+#define PROBE_ERROR "Probe stride mismatch\n"
+#define TRAIN_ERROR "Trainer output mismatch\n"
+#else
+#include "simdutf_c.h"
+#define CONVERT simdutf_convert_utf16le_to_utf8
+#define LIBRARY "libsimdutf"
+#define SYMBOL "simdutf_convert_utf16le_to_utf8"
+#define TRAIN_WORD 'A'
+#define TRAINER_LABEL "ASCII"
+#define TRAINER_COLUMN "ascii_calls"
+#define PROBE_ERROR "CJK conversion failed\n"
+#define TRAIN_ERROR "ASCII conversion failed\n"
+#endif
 
 #define MIB (1u << 20)
 #define TILES 16
@@ -59,14 +82,14 @@ static double measure(uint32_t shift) {
 	uint64_t start = timestamp();
 
 	for(uint32_t i = 0; i < CALLS; ++i) {
-		total += simdutf_convert_utf16le_to_utf8(input, 2048, output);
+		total += CONVERT(input, 2048, output);
 
 	}
 
 	uint64_t elapsed = timestamp() - start;
 
 	if(total != 6144 * CALLS) {
-		fputs("CJK conversion failed\n", stderr);
+		fputs(PROBE_ERROR, stderr);
 		exit(EXIT_FAILURE);
 
 	}
@@ -83,13 +106,17 @@ static void train(uint32_t pass) {
 	size_t bytes = convert_ascii(input, 2 * MIB, output);
 
 	if(bytes != 2 * MIB || output[0] != 'A' || output[bytes - 1] != 'A') {
-		fputs("ASCII conversion failed\n", stderr);
+		fputs(TRAIN_ERROR, stderr);
 		exit(EXIT_FAILURE);
 
 	}
 }
 
 #include "timeline.h"
+
+#ifdef REDUCE
+#include "reduce.h"
+#else
 
 // [=]===^=[ compare ]==========================================================================[=]
 static void compare(void) {
@@ -119,11 +146,17 @@ static void compare(void) {
 	}
 }
 
+#endif
+
 // [=]===^=[ main ]==============================================================================[=]
 int main(int argc, char **argv) {
 	uint64_t window = 0;
 	cpu_set_t cpus;
+#ifdef ASSEMBLY
+	char16_t text[] = { 0x8000 };
+#else
 	char16_t text[] = { 0x65e5, 0x672c, 0x8a9e };
+#endif
 	char16_t *input = probe + 0x240 / 2;
 
 	if(argc > 1) {
@@ -132,7 +165,11 @@ int main(int argc, char **argv) {
 		window = strtoull(argv[1], &end, 10);
 
 		if(argc != 2 || argv[1][0] < '0' || argv[1][0] > '9' || !window || window > UINT32_MAX || *end) {
+#ifdef REDUCE
+			fprintf(stderr, "Usage: %s [positive-observation-ms]\n", argv[0]);
+#else
 			fputs("Usage: repro [positive-observation-ms]\n", stderr);
+#endif
 			return EXIT_FAILURE;
 
 		}
@@ -144,8 +181,13 @@ int main(int argc, char **argv) {
 
 	}
 
+#ifdef ASSEMBLY
+	if(!__builtin_cpu_supports("avx2")) {
+		fputs("Requires AVX2\n", stderr);
+#else
 	if(!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("bmi2") || !__builtin_cpu_supports("bmi")) {
 		fputs("Requires the simdutf Haswell instruction set\n", stderr);
+#endif
 		return EXIT_FAILURE;
 
 	}
@@ -157,7 +199,7 @@ int main(int argc, char **argv) {
 	}
 
 	for(uint32_t i = 0; i < 2048; ++i) {
-		input[i] = text[i % 3];
+		input[i] = text[i % (sizeof(text) / sizeof(*text))];
 
 	}
 
@@ -167,16 +209,25 @@ int main(int argc, char **argv) {
 		char16_t *ascii = training + tile * 3 * MIB + 0x240 / 2;
 
 		for(uint32_t i = 0; i < 2 * MIB; ++i) {
-			ascii[i] = 'A';
+			ascii[i] = TRAIN_WORD;
 
 		}
 	}
 
+#ifdef REDUCE
+	if(!window) {
+		measure(0);
+		measure(128);
+		return compare();
+
+	}
+
+#endif
 	// NOTE(peter): Separate loader namespaces give the trainer and probe distinct instruction addresses.
-	void *library = dlmopen(LM_ID_NEWLM, "libsimdutf.so", RTLD_NOW | RTLD_LOCAL);
+	void *library = dlmopen(LM_ID_NEWLM, LIBRARY ".so", RTLD_NOW | RTLD_LOCAL);
 
 	if(library) {
-		convert_ascii = dlsym(library, "simdutf_convert_utf16le_to_utf8");
+		convert_ascii = dlsym(library, SYMBOL);
 
 		if(convert_ascii) {
 			measure(0);
@@ -187,7 +238,7 @@ int main(int argc, char **argv) {
 				struct point *points = calloc(capacity, sizeof(*points));
 
 				if(points) {
-					puts("mode,phase,ascii_calls,start_ms,from_train_end_ms,pair_ms,aligned_ns,shifted_ns,relative_pct,switches,streak");
+					puts("mode,phase," TRAINER_COLUMN ",start_ms,from_train_end_ms,pair_ms,aligned_ns,shifted_ns,relative_pct,switches,streak");
 					timeline(points, capacity, window * 1000000, PASSES);
 					timeline(points, capacity, window * 1000000, INTERVAL);
 					free(points);
@@ -199,9 +250,11 @@ int main(int argc, char **argv) {
 
 				}
 
+#ifndef REDUCE
 			} else {
 				compare();
 
+#endif
 			}
 
 			dlclose(library);

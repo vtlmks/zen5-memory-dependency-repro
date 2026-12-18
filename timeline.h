@@ -125,7 +125,7 @@ static void timeline(struct point *points, size_t capacity, uint64_t window, uin
 	fprintf(stderr, "%s: training ended at %.3f ms, episodes %zu", mode, (stop - start) / 1e6, events);
 
 	if(events) {
-		fprintf(stderr, ", first slow pair at %.3f ms after %u ASCII calls, longest observed %.3f ms", (points[first].start - start) / 1e6, first < hold ? (uint32_t)first * step : PASSES, longest);
+		fprintf(stderr, ", first slow pair at %.3f ms after %u " TRAINER_LABEL " calls, longest observed %.3f ms", (points[first].start - start) / 1e6, first < hold ? (uint32_t)first * step : PASSES, longest);
 
 	}
 

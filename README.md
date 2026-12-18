@@ -55,3 +55,50 @@ Neither trial recorded a thread context switch before the final sleep. In the sh
 Both paths use the unmodified `simdutf_convert_utf16le_to_utf8` entry point. The build enables only the Haswell backend. A second glibc loader namespace gives the ASCII loop distinct instruction addresses. The trainer rotates through 16 buffers containing 4 MiB each of UTF-16LE ASCII, processing 640 MiB in total. The probe repeats U+65E5, U+672C and U+8A9E across 2,048 code units and produces 6,144 bytes.
 
 The probe uses a 2 MiB aligned allocation and requests transparent huge pages. Its input starts at offset `0x240` and its output at 1 MiB plus `0x280` or `0x300`. This small reproducer leaves physical backing to Linux. The original experiment used a locked shared huge page.
+
+## Reproduce the slowdown without simdutf
+
+The AVX2 loop in [loops.S](loops.S) uses two constant inputs. Its build needs Linux x86-64, glibc, Bash, GCC and GNU cp. It runs offline. To repeat the same placement test with real conversions, build the comparison target too.
+
+```sh
+./build.sh reduce
+taskset -c 9 ./build/reduce
+taskset -c 9 ./build/reduce 5000
+
+./build.sh compare
+taskset -c 9 ./build/compare
+```
+
+Both paths in the assembly loop start with the same 32-byte load. The trainer reads repeated `0x4141` words and stores the low 16 bytes. The probe reads repeated `0x8000` words. It computes the stride as `(loaded_dword & 0x1000) | 12`. This always gives 12 for the fixture while keeping the stride dependent on the load. Three multiplies by one lengthen that dependency. Four overlapping 16-byte stores advance the pointer by 12 bytes each, so the final store touches four bytes beyond the 6,144-byte advance inside the private scratch buffer. The probe measures this access pattern and produces no UTF-8.
+
+Without a time argument, both programs run six rounds, reversing case order each round. The probe stays put. Only the trainer changes.
+
+| Case | Trainer placement |
+| --- | --- |
+| `shared` | Second mapping of the probe library at a different virtual address |
+| `copy` | Byte-identical file with a different inode at the same trainer virtual address as `shared` |
+| `same` | The probe's own entry point |
+| `none` | Skip training |
+| `neighbor` | Identical loop 2,048 bytes farther into the shared code page, assembly only |
+
+[The harness](reduce.h) checks the trainer mapping address within each launch. Each row gives the baseline, two post-training pairs (`a1,b1` and `a2,b2`) and the post-sleep pair in ns/call, aligned first. Both relative changes must reach +10% for `episode=1`. The switch count covers the end of the baseline through the second post-training pair. A positive time argument selects the continuous and sampled timelines with the shared mapping.
+
+### Placement results on Zen 5
+
+On the 9950X3D with the settings above, ten launches of each program alternated, starting with the assembly version. One `neighbor` row recorded a thread context switch and was excluded. The counts show trials meeting the two-pair criterion. Trials within a launch share the same buffers and mappings for the probe.
+
+| Probe | Shared | Copy | Same | No training | Neighbor |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AVX2 assembly | 55/60 | 0/60 | 17/60 | 0/60 | 0/59 |
+| simdutf 9.5.0 | 54/60 | 0/60 | 54/60 | 0/60 | n/a |
+
+Every launch of both programs had at least one episode with the shared mapping. The table below includes all 60 shared trials per program. Times are medians in ns/call. The last column is the median of the per-trial relative changes for the second pair.
+
+| Probe | Aligned before → second | Shifted before → second | Aligned after sleep | Relative change |
+| --- | ---: | ---: | ---: | ---: |
+| AVX2 assembly | 107.6 → 149.2 | 105.2 → 104.9 | 107.4 | +35.2% |
+| simdutf 9.5.0 | 291.2 → 339.6 | 291.8 → 288.6 | 291.6 | +17.9% |
+
+In a separate continuous assembly run, all 2,374 pairs qualified over 5,001 ms with zero recorded thread context switches. The ratio returned to within 0.7% of baseline after the sleep.
+
+Changing the trainer's backing file at the same virtual address eliminated the observed transfer in both programs. Moving the assembly trainer within the shared page also eliminated it. The two probes differ in how often training through the probe's own entry point works. These observations constrain which instruction locations interact. Timing alone does not identify a predictor or its indexing scheme.
